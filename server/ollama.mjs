@@ -986,6 +986,7 @@ let planState = { parked: {}, streaks: {}, cycleInitialized: false, cycle: 0, un
 let planStateLoaded = false;
 let planLastSnapshot = null;
 const planAnnounced = new Set(); // terminale "Plan: …" satırı yazılmış adımlar
+const planParkLogged = new Map(); // `${cycle}|${stepKey}` → park mesajı yazıldı mı
 const planFocusRotation = new Map(); // unitId -> deneme sayacı (odak cümlesini döndürmek için)
 
 async function loadPlanState() {
@@ -1030,9 +1031,14 @@ async function nextPlanStep(items, inflight = {}, size = 1) {
  await ensureCyclicPlanState(items);
  let snap = cyclicPlanSnapshot({ contexts, quota: PLAN.quota, passes: PLAN.passes, parked: planState.parked, cycle: planState.cycle, unitIndex: planState.unitIndex, cycleProgress: planState.cycleProgress });
  if (snap.allParked && Object.keys(inflight).length === 0) {
-  tempoLog(`Plan çevrimi ${snap.cycle + 1}: sıradaki adımların tümü park edildi; ${snap.parkedSteps.length} adım yeniden deneniyor.`);
-  planState = { ...planState, parked: {}, streaks: {} };
+  // Çevrimin üretilebilir kısmı bitti: kalan adımlar parklı. Park kayıtlarını burada AÇMA;
+  // aksi hâlde tıkanmış adım hemen yeniden seçilir ve plan kilitlenir. Onun yerine çevrimi
+  // kapat: ilerleme sıfırlanır, park kayıtları temizlenir ve tükenmiş bölüm yeni çevrimde
+  // yeniden denenir — üretim asla durmaz.
+  tempoLog(`Plan çevrimi ${snap.cycle + 1}: bu çevrimde üretilebilecek adım kalmadı (${snap.parkedSteps.length} adım parklı); yeni çevrime geçiliyor.`);
+  planState = advanceToNextCycle(planState);
   planAnnounced.clear();
+  planParkLogged.clear();
   await savePlanState();
   snap = cyclicPlanSnapshot({ contexts, quota: PLAN.quota, passes: PLAN.passes, parked: planState.parked, cycle: planState.cycle, unitIndex: planState.unitIndex, cycleProgress: planState.cycleProgress });
  }
@@ -1055,11 +1061,35 @@ async function recordPlanOutcome(step, outcome, done = 0) {
  const res = notePlanOutcome(planState, step, outcome, { stuckLimit: PLAN.stuckLimit, done });
  planState = res.state;
  if (res.parkedNow) {
-  const msg = `${describeStep(step)}: üst üste ${PLAN.stuckLimit} deneme soru çıkarmadı (${done}/${step.quota}). Konu özeti yeni soru için yetersiz kalmış olabilir; adım atlandı, sıradakine geçiliyor.`;
-  tempoLog(`Plan: ${msg}`);
-  pushAutoEvent({ unit: step.unitId, ok: false, kind: 'plan_skipped', message: msg });
+  // Mesaj aynı adım için her seferinde yinelenmesin: çevrim başına bir kez yazılır.
+  const visitKey = `${planState.cycle}|${step.key}`;
+  if (!planParkLogged.has(visitKey)) {
+   planParkLogged.set(visitKey, Date.now());
+   const cycleNo = (Number(planState.cycle) || 0) + 1;
+   const msg = `${describeStep(step)}: bu çevrimde üst üste ${PLAN.stuckLimit} deneme soru çıkarmadı (${done}/${step.quota}). Adım bu çevrimde atlandı; sıradaki bölüme geçildi.`;
+   tempoLog(`Plan: ${msg}`);
+   pushAutoEvent({ unit: step.unitId, ok: false, kind: 'plan_skipped', message: msg });
+  }
+ } else if (outcome === 'approved') {
+  planParkLogged.delete(`${planState.cycle}|${step.key}`);
  }
+ // Park kaydı diske de yazılmalı; mesaj tekrarı olsa bile durum kaydı atlanmaz.
  if (JSON.stringify(planState) !== before) await savePlanState();
+}
+
+/**
+ * Tüm açık adımlar park edildiğinde çevrimi kapatır: ilk üniteden başlar, ilerlemeyi
+ * sıfırlar ve park kayıtlarını temizler. Tükenmiş bölüm yeni çevrimde yeniden denenir.
+ */
+function advanceToNextCycle(state) {
+ return {
+  ...state,
+  cycle: (Number(state.cycle) || 0) + 1,
+  unitIndex: 0,
+  cycleProgress: Object.fromEntries(contexts.map(context => [context.id, 0])),
+  parked: {},
+  streaks: {}
+ };
 }
 
 /** /status için plan özeti (arayüz bunu gösterir). */

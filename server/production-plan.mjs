@@ -4,6 +4,15 @@
 // son ünite bitince yeni çevrim ilk üniteden başlar ve üretim kesintisiz sürer.
 // Eşzamanlı soru görevleri aynı ünite üzerinde çalışır. Zorluk sınıflandırması yapılmaz.
 //
+// TIKANMA KURALI
+// Bir adım üst üste `stuckLimit` denemede soru çıkaramazsa "park edilir". Park edilen adım
+// O ÇEVRİMDE bir daha seçilmez; ünitesinde açık iş kalmadıysa plan sıradaki üniteye geçer.
+// Böylece tükenmiş tek bir bölüm üretimi kilitlemez. Çevrim tamamlanınca park kayıtları
+// temizlenir ve adım yeni çevrimde yeniden denenir.
+//
+// (Eski sürümde park edilen adım tam o anda "geri açılıyordu": plan tıkanıyor ve
+// "üst üste N deneme soru çıkarmadı" satırı sonsuza kadar yineleniyordu.)
+//
 // Bu dosya saf planlama / metin yardımcılarından oluşur (dosya/ağ erişimi yok).
 
 export const DEFAULT_PLAN_QUOTA = 50;
@@ -86,22 +95,46 @@ export function initializeCyclicPlanState({ contexts, items, quota = DEFAULT_PLA
  return { ...state, cycleInitialized: true, cycle, unitIndex, cycleProgress };
 }
 
+/**
+ * Ünitede bu çevrimde AÇIK iş var mı? (kotası dolmamış ve park edilmemiş bir tur)
+ * Plan sırası bu soruyla ilerler: açık işi olmayan ünite sıradakine geçişi engellemez.
+ */
+function unitHasOpenWork(state, unitId, quota, passes) {
+ const progress = Math.max(0, Math.min(quota * passes, Number(state?.cycleProgress?.[unitId]) || 0));
+ for (let pass = 1; pass <= passes; pass++) {
+  if (progress < pass * quota && !state?.parked?.[stepKey(unitId, pass)]) return true;
+ }
+ return false;
+}
+
 export function advanceCyclicPlanState(state, unitId, contexts, quota = DEFAULT_PLAN_QUOTA, passes = DEFAULT_PLAN_PASSES) {
  const target = quota * passes;
  const next = { ...state, cycleProgress: { ...(state?.cycleProgress || {}) }, parked: { ...(state?.parked || {}) }, streaks: { ...(state?.streaks || {}) } };
  const contextIndex = contexts.findIndex(context => context.id === unitId);
  if (contextIndex < 0) return next;
  next.cycleProgress[unitId] = Math.min(target, (next.cycleProgress[unitId] || 0) + 1);
- // Retire this pass marker; it must not park the same pass in the next cycle.
- const completedPass = Math.ceil(next.cycleProgress[unitId] / quota);
- delete next.parked[stepKey(unitId, completedPass)];
- delete next.streaks[stepKey(unitId, completedPass)];
- let unitIndex = Math.max(0, Math.min(contexts.length - 1, Number(next.unitIndex) || 0));
- while (unitIndex < contexts.length && next.cycleProgress[contexts[unitIndex].id] >= target) {
-  const completedUnitId = contexts[unitIndex].id;
+ // DİKKAT: İlerleme kaydı park işaretini SİLMEZ. Eski sürüm burada siliyordu; park edilen
+ // adım hemen yeniden seçiliyor ve plan kilitleniyordu. Park kaydı ancak KOTASI DOLAN tur
+ // için ya da ünitenin hedefi dolunca anlamını yitirir.
+ const filledPass = Math.ceil(next.cycleProgress[unitId] / quota);
+ if (next.cycleProgress[unitId] >= filledPass * quota) {
+  delete next.parked[stepKey(unitId, filledPass)];
+  delete next.streaks[stepKey(unitId, filledPass)];
+ }
+ if (next.cycleProgress[unitId] >= target) {
   for (let pass = 1; pass <= passes; pass++) {
-   delete next.parked[stepKey(completedUnitId, pass)];
-   delete next.streaks[stepKey(completedUnitId, pass)];
+   delete next.parked[stepKey(unitId, pass)];
+   delete next.streaks[stepKey(unitId, pass)];
+  }
+ }
+ let unitIndex = Math.max(0, Math.min(contexts.length - 1, Number(next.unitIndex) || 0));
+ while (unitIndex < contexts.length && !unitHasOpenWork(next, contexts[unitIndex].id, quota, passes)) {
+  const completedUnitId = contexts[unitIndex].id;
+  if (next.cycleProgress[completedUnitId] >= target) {
+   for (let pass = 1; pass <= passes; pass++) {
+    delete next.parked[stepKey(completedUnitId, pass)];
+    delete next.streaks[stepKey(completedUnitId, pass)];
+   }
   }
   unitIndex++;
  }
@@ -126,22 +159,33 @@ export function cyclicPlanSnapshot({ contexts, quota = DEFAULT_PLAN_QUOTA, passe
   const isParked = Boolean(parked[step.key]) && done < step.quota;
   return { ...step, done, parked: isParked };
  });
+ // ETKİN ÜNİTE: sıradaki üniteden başlayarak, içinde AÇIK (park edilmemiş, kotası dolmamış)
+ // adım bulunan ilk ünite. Park edilen adım burada geri AÇILMAZ; eski sürüm açıyordu ve
+ // plan tıkanmış adımın etrafında sonsuza kadar dönüyordu.
  let activeIndex = Math.max(0, Math.min(contexts.length - 1, Math.floor(Number(unitIndex) || 0)));
- while (activeIndex < contexts.length && (Number(cycleProgress[contexts[activeIndex].id]) || 0) >= target) activeIndex++;
- if (activeIndex >= contexts.length) activeIndex = 0;
- const activeUnit = contexts[activeIndex]?.id;
- let queue = activeUnit ? all.filter(step => step.unitId === activeUnit && step.done < step.quota && !step.parked) : [];
- if (activeUnit && queue.length === 0) {
-  const retry = all.find(step => step.unitId === activeUnit && step.done < step.quota && step.parked);
-  if (retry) { retry.parked = false; queue = [retry]; }
+ const ordered = [
+  ...contexts.map((_, i) => i).filter(i => i >= activeIndex),
+  ...contexts.map((_, i) => i).filter(i => i < activeIndex)
+ ];
+ let queue = [], activeUnit = null, openWork = false;
+ for (const index of ordered) {
+  const context = contexts[index];
+  const progress = Math.max(0, Math.min(target, Number(cycleProgress[context.id]) || 0));
+  if (progress >= target) continue;
+  const open = all.filter(step => step.unitId === context.id && step.done < step.quota && !step.parked);
+  if (open.length) { openWork = true; activeIndex = index; activeUnit = context.id; queue = open; break; }
+  if (all.some(step => step.unitId === context.id && step.done < step.quota)) openWork = true;
  }
+ if (!activeUnit) activeIndex = Math.min(activeIndex, contexts.length - 1);
  const totalDone = contexts.reduce((sum, context) => sum + (Number(cycleProgress[context.id]) || 0), 0);
  return {
   current: queue[0] || null, queue, all, complete: false, continuous: true,
   cycle, unitIndex: activeIndex, activeUnit,
   totalDone, totalTarget: contexts.length * target, targetPerUnit: target,
-  allParked: !queue.length && all.some(step => step.unitId === activeUnit && step.parked),
-  parkedSteps: all.filter(step => step.unitId === activeUnit && step.parked), steps,
+  // Açık iş yok (her açık adım park edilmiş): çevrimin üretilebilir kısmı bitti. Çağıran
+  // taraf bunu yeni çevrime geçiş sinyali olarak kullanabilir.
+  allParked: !queue.length && openWork,
+  parkedSteps: all.filter(step => step.parked && step.done < step.quota), steps,
   counts: new Map(contexts.map(context => [stepKey(context.id), Number(cycleProgress[context.id]) || 0]))
  };
 }
@@ -158,21 +202,24 @@ export function planSnapshot({ contexts, items, quota = DEFAULT_PLAN_QUOTA, pass
   if (isParked) parkedSteps.push({ ...step, done });
   return { ...step, done, parked: isParked };
  });
- // Strict unit-first rule: parking a stalled pass may not let production enter a later unit.
- // Work through the active unit's other passes, then retry its first parked pass before advancing.
- const activeUnit = contexts.find(context => (counts.get(stepKey(context.id)) || 0) < quota * passes)?.id;
- let queue = activeUnit ? all.filter(step => step.unitId === activeUnit && step.done < step.quota && !step.parked) : [];
- if (activeUnit && queue.length === 0) {
-  const retry = all.find(step => step.unitId === activeUnit && step.done < step.quota && step.parked);
-  if (retry) {
-   retry.parked = false;
-   queue = [retry];
-  }
- }
+ // Birim sırası korunur: içinde AÇIK iş (park edilmemiş, kotası dolmamış adım) bulunan ilk
+ // ünite etkin ünitedir. Park edilen adım, ünitesinde açık iş kalmadığı sürece sıradaki
+ // üniteye geçişi ENGELLEMEZ; aksi hâlde tek bir tükenmiş bölüm planı kilitler.
+ const activeContext = contexts.find(context => {
+  const unitSteps = all.filter(step => step.unitId === context.id && step.done < step.quota);
+  return unitSteps.some(step => !step.parked);
+ }) || null;
+ const activeUnit = activeContext?.id;
+ const queue = activeUnit ? all.filter(step => step.unitId === activeUnit && step.done < step.quota && !step.parked) : [];
  const current = queue[0] || null;
  const totalTarget = contexts.length * quota * passes;
  const complete = totalDone >= totalTarget;
- return { current, queue, all, complete, allParked: !complete && !current && parkedSteps.length > 0, totalDone, totalTarget, parkedSteps, steps, counts };
+ return {
+  current, queue, all, complete, activeUnit,
+  // Açık iş kalmadı ve kalan adımlar parklı: plan yalnızca park kayıtlarıyla ayakta.
+  allParked: !complete && !current && parkedSteps.length > 0,
+  totalDone, totalTarget, parkedSteps, steps, counts
+ };
 }
 
 export function planBatch(all, _size = 1) {
@@ -183,7 +230,11 @@ export function planBatch(all, _size = 1) {
 }
 
 export function pickPlanWork(all, _size = 1, inflight = {}) {
- const batch = planBatch(all);
+ // Park edilmiş adım ASLA seçilmez: park, "bu çevrimde bu adımdan soru çıkmıyor"
+ // anlamına gelir. (Eski sürüm yalnızca planBatch'e güveniyordu; orada park filtresi
+ // olsa da çağıranlar hazır `all` listesini yeniden filtreleyince park işareti
+ // kaybolabiliyordu. Filtre burada, seçimin son adımında da uygulanır.)
+ const batch = planBatch(all).filter(s => !s.parked);
  const step = batch.find(s => s.done + (inflight[s.key] || 0) < s.quota);
  return step || null;
 }

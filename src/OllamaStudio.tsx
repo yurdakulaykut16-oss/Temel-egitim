@@ -357,7 +357,7 @@ export function OllamaStudio({read}: {read: string[]}) {
       <div className="lineup-head">
        <b>Üretim planı</b>
        <span className={`jarvis-badge ${plan.complete ? 'ok' : 'neutral'}`}>
-        {plan.continuous ? `Çevrim ${(plan.cycle ?? 0) + 1} · ${plan.current ? `${plan.current.pass}/${plan.passCount} tur` : 'adım yeniden denenecek'}` : plan.complete ? 'Plan tamamlandı' : plan.current ? `${plan.current.pass}. tur` : 'Atlanan adımlar yeniden denenecek'}
+        {plan.continuous ? `Çevrim ${(plan.cycle ?? 0) + 1} · ${plan.current ? `${plan.current.pass}/${plan.passCount} tur` : 'adım yeniden denenecek'}` : plan.complete ? 'Plan tamamlandı' : plan.current ? `${plan.current.pass}. tur` : 'Bekleyen bölümler yeni çevrimde denenecek'}
        </span>
        <span>Toplam <b>{plan.totalDone ?? 0}</b> / {plan.totalTarget ?? 0} soru</span>
       </div>
@@ -385,12 +385,12 @@ export function OllamaStudio({read}: {read: string[]}) {
       })()}
       <p className="lineup-line">
        Sıra 1. kitabın 1. bölümünden başlayarak ilerler. Her ünite için {plan.passCount} tur boyunca tur başına en çok {plan.quota} soru üretilir; çevrim hedefi {plan.perUnitTarget} onaylı sorudur.
-       {(plan.parallel ?? 1) > 1 ? ` Aynı ünitede ${plan.parallel} soru hattı birlikte çalışır; hedef dolmadan sonraki üniteye geçilmez.` : ` Hedef dolmadan sonraki üniteye geçilmez.`} Son ünite tamamlanınca yeni çevrim ilk üniteden başlar; üretim durmaz. Sorular bölümün kitap sayfalarından (ve işaretli internet kaynaklarından) derlenmiş özetinden kurulur; her soru kartında kitabın içindekiler bölümündeki konu başlığı ve kitap sayfası yazar. Aynı bilgi yeniden sorulduğunda farklı bir soru biçimi kullanılır.
+       {(plan.parallel ?? 1) > 1 ? ` Aynı ünitede ${plan.parallel} soru hattı birlikte çalışır; üretim sıradaki üniteye ancak bu ünitede açık tur kalmayınca geçer.` : ` Üretim, bu ünitede açık tur kalmayınca sıradaki üniteye geçer.`} Son ünite tamamlanınca yeni çevrim ilk üniteden başlar; üretim durmaz. Sorular bölümün kitap sayfalarından (ve işaretli internet kaynaklarından) derlenmiş özetinden kurulur; her soru kartında kitabın içindekiler bölümündeki konu başlığı ve kitap sayfası yazar. Aynı bilgi yeniden sorulduğunda farklı bir soru biçimi kullanılır.
       </p>
       {(plan.parked || []).length > 0 && (
        <p className="lineup-warn">
         ⚠ Atlanan adımlar: {(plan.parked || []).slice(0, 6).map(p => `${p.bookNo}. kitap ${p.unitNo}. bölüm (${p.done}/${p.quota})`).join(', ')}{(plan.parked || []).length > 6 ? ` ve ${(plan.parked || []).length - 6} adım daha` : ''}.
-        Bu adımlarda üst üste {plan.stuckLimit} deneme soru çıkarmadı (konu özeti yeni soru için yetersiz kalmış olabilir). Diğer adımlar bitince yeniden denenir.
+        Bu adımlarda üst üste {plan.stuckLimit} deneme soru çıkarmadı; bu çevrimde atlandılar. Üretim diğer bölümlerde sürüyor, yeni çevrimde yeniden denenecekler.
        </p>
       )}
      </div>

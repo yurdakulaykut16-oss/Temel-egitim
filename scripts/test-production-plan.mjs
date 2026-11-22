@@ -107,6 +107,68 @@ test('continuous plan keeps each pass capped at 50, finishes units in order, and
  assert.equal(cyclicPlanSnapshot({ contexts: small, quota, passes, ...existing }).current.pass, 2);
 });
 
+test('tıkanan adım park edilir, AYNI çevrimde yeniden seçilmez ve plan sıradaki üniteye geçer', () => {
+ // Canlı hatadaki senaryo: bölüm 94/100'de tıkandı, her deneme reddedildi. Eski sürüm
+ // adımı park eder etmez yeniden seçiyordu; plan hiç ilerlemiyor ve "üst üste 25 deneme
+ // soru çıkarmadı" satırı sonsuza kadar yineleniyordu.
+ const [stuckUnit, nextUnit] = contexts;
+ const quota = 100, passes = 1;
+ const cycleProgress = Object.fromEntries(contexts.map(context => [context.id, 0]));
+ cycleProgress[stuckUnit.id] = 94;
+ let state = { cycleInitialized: true, cycle: 0, unitIndex: 0, cycleProgress, parked: {}, streaks: {} };
+
+ // 25 ardışık red: adım park edilir.
+ const step = buildPlanSteps(contexts, quota, passes).find(s => s.unitId === stuckUnit.id);
+ let parkedNow = 0;
+ for (let n = 0; n < 25; n++) {
+  const result = notePlanOutcome(state, step, 'rejected', { stuckLimit: 25, done: 94 });
+  state = result.state;
+  if (result.parkedNow) parkedNow++;
+ }
+ assert.equal(parkedNow, 1, 'adım yalnızca bir kez park edilir');
+
+ // Park edilen adım seçim listesinde görünmüyor: plan hemen sıradaki üniteye geçer.
+ const afterPark = cyclicPlanSnapshot({ contexts, quota, passes, ...state });
+ assert.equal(afterPark.current?.unitId, nextUnit.id, 'tıkanan adım atlanır, sıradaki ünite seçilir');
+ assert.equal(afterPark.queue.some(step => step.unitId === stuckUnit.id), false);
+ assert.ok(afterPark.parkedSteps.some(p => p.unitId === stuckUnit.id));
+
+ // Sıradaki üniteye geçiş: ilerleme kaydı tıkanan ünitenin park işaretini SİLMEZ.
+ const advanced = advanceCyclicPlanState(state, nextUnit.id, contexts, quota, passes);
+ assert.ok(advanced.parked[step.key], 'başka ünitenin ilerlemesi park kaydını silmemeli');
+ const snap = cyclicPlanSnapshot({ contexts, quota, passes, ...advanced });
+ assert.equal(snap.activeUnit, nextUnit.id, 'plan sıradaki üniteye geçmeli');
+ assert.equal(snap.current.unitId, nextUnit.id);
+ assert.equal(snap.current.unitId === stuckUnit.id, false);
+
+ // Aynı çevrimde bir daha DENENMEZ: tüm üniteler hedefine ulaşana kadar (çevrim sonu)
+ // tıkanan adım seçilmez ve en fazla 29 × 100 = 2.900 onay üretilir.
+ let cursor = advanced;
+ let stuckSelected = 0;
+ let approvals = 0;
+ for (let guard = 0; guard < contexts.length * quota * 2; guard++) {
+  const s = cyclicPlanSnapshot({ contexts, quota, passes, ...cursor });
+  const picked = s.current;
+  if (!picked) break;
+  if (picked.unitId === stuckUnit.id) stuckSelected++;
+  approvals++;
+  const before = cursor.cycle;
+  cursor = advanceCyclicPlanState(cursor, picked.unitId, contexts, quota, passes);
+  // Yeni çevrim başladı: tıkanan adım burada yeniden denenebilir, sayımı durdur.
+  if (cursor.cycle > before) break;
+ }
+ assert.equal(stuckSelected, 0, 'park edilen adım aynı çevrimde yeniden denenmemeli');
+ // Tıkanan ünite 94'te kalıp atlandığı için çevrim, diğer 28 ünitenin 100'er
+ // onayıyla kapanır. Döngüden önce bir kez ilerletildiği için sayaç bir eksik sayar.
+ assert.equal(approvals, (contexts.length - 1) * quota - 1, 'çevrim, tıkanan ünite dışındaki tüm üniteler dolunca kapanır');
+ assert.equal(cursor.cycle, 1, 'bir çevrim tamamlanınca yeni çevrim başlar');
+ assert.deepEqual(cursor.parked, {}, 'yeni çevrimde park kayıtları temizlenir');
+
+ // Yeni çevrimde adım yeniden denenebilir: üretim asla kilitsiz kalmaz.
+ const fresh = cyclicPlanSnapshot({ contexts, quota, passes, ...cursor });
+ assert.equal(fresh.current.unitId, stuckUnit.id, 'yeni çevrim ilk üniteden başlar ve tıkanan adımı yeniden dener');
+});
+
 test('source-evidence helper accepts source wording and rejects unsupported evidence', () => {
  const summary = contexts[0].text;
  const sentence = splitSummarySentences(summary).find(line => line.length >= 15);
